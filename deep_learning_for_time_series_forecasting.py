@@ -324,7 +324,7 @@ print('Validation rmse:', np.sqrt(mean_squared_error(Y_valid, cnn_valid_pred)))
 """#### LSTM on train and validation"""
 
 lstm_train_pred = model_lstm.predict(X_train_series)
-lstm_valid_pred = model_cnn.predict(X_valid_series)
+lstm_valid_pred = model_lstm.predict(X_valid_series)
 print('Train rmse:', np.sqrt(mean_squared_error(Y_train, lstm_train_pred)))
 print('Validation rmse:', np.sqrt(mean_squared_error(Y_valid, lstm_valid_pred)))
 
