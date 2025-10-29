@@ -1,0 +1,25 @@
+# Core dependencies for Deep Learning for Time Series Forecasting
+
+# Data manipulation and analysis
+numpy>=1.19.0
+pandas>=1.2.0
+
+# Deep learning frameworks
+tensorflow>=2.0.0
+keras>=2.4.0
+
+# Machine learning utilities
+scikit-learn>=0.24.0
+
+# Visualization
+matplotlib>=3.3.0
+plotly>=4.14.0
+
+# Jupyter support (optional)
+jupyter>=1.0.0
+ipython>=7.20.0
+
+# Development tools (optional)
+pytest>=6.2.0
+black>=21.0
+flake8>=3.9.0
