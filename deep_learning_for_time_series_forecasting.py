@@ -34,7 +34,9 @@ from keras import optimizers
 from keras.utils import plot_model
 from keras.models import Sequential, Model
 from keras.layers.convolutional import Conv1D, MaxPooling1D
-from keras.layers import Dense, LSTM, RepeatVector, TimeDistributed, Flatten
+from keras.layers import Dense, LSTM, RepeatVector, TimeDistributed, Flatten, Dropout, Bidirectional
+from keras.layers.normalization import BatchNormalization
+from keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
 from sklearn.metrics import mean_squared_error
 from sklearn.model_selection import train_test_split
 import plotly.plotly as py
@@ -121,7 +123,44 @@ train = train[(train['date'] >= '2017-01-01')]
 train_gp = train.sort_values('date').groupby(['item', 'store', 'date'], as_index=False)
 train_gp = train_gp.agg({'sales':['mean']})
 train_gp.columns = ['item', 'store', 'date', 'sales']
+
+"""### Feature Engineering: Add temporal features"""
+
+# Extract temporal features from date
+train_gp['dayofweek'] = train_gp['date'].dt.dayofweek
+train_gp['month'] = train_gp['date'].dt.month
+train_gp['year'] = train_gp['date'].dt.year
+train_gp['dayofyear'] = train_gp['date'].dt.dayofyear
+train_gp['quarter'] = train_gp['date'].dt.quarter
+train_gp['weekofyear'] = train_gp['date'].dt.isocalendar().week
+
+# Add cyclical encoding for temporal features to preserve periodicity
+train_gp['dayofweek_sin'] = np.sin(2 * np.pi * train_gp['dayofweek'] / 7)
+train_gp['dayofweek_cos'] = np.cos(2 * np.pi * train_gp['dayofweek'] / 7)
+train_gp['month_sin'] = np.sin(2 * np.pi * train_gp['month'] / 12)
+train_gp['month_cos'] = np.cos(2 * np.pi * train_gp['month'] / 12)
+train_gp['dayofyear_sin'] = np.sin(2 * np.pi * train_gp['dayofyear'] / 365)
+train_gp['dayofyear_cos'] = np.cos(2 * np.pi * train_gp['dayofyear'] / 365)
+
 train_gp.head()
+
+"""### Feature Engineering: Add rolling statistics"""
+
+# Sort by item, store, and date to ensure proper rolling window calculation
+train_gp = train_gp.sort_values(['item', 'store', 'date'])
+
+# Calculate rolling statistics for sales (7-day and 30-day windows)
+# Using groupby to calculate rolling stats per item-store combination
+train_gp['rolling_mean_7'] = train_gp.groupby(['item', 'store'])['sales'].transform(lambda x: x.rolling(window=7, min_periods=1).mean())
+train_gp['rolling_std_7'] = train_gp.groupby(['item', 'store'])['sales'].transform(lambda x: x.rolling(window=7, min_periods=1).std())
+train_gp['rolling_min_7'] = train_gp.groupby(['item', 'store'])['sales'].transform(lambda x: x.rolling(window=7, min_periods=1).min())
+train_gp['rolling_max_7'] = train_gp.groupby(['item', 'store'])['sales'].transform(lambda x: x.rolling(window=7, min_periods=1).max())
+
+train_gp['rolling_mean_30'] = train_gp.groupby(['item', 'store'])['sales'].transform(lambda x: x.rolling(window=30, min_periods=1).mean())
+train_gp['rolling_std_30'] = train_gp.groupby(['item', 'store'])['sales'].transform(lambda x: x.rolling(window=30, min_periods=1).std())
+
+# Fill any remaining NaN values with 0
+train_gp = train_gp.fillna(0)
 
 """### Transform the data into a time series problem"""
 
@@ -174,7 +213,7 @@ labels_col = 'sales(t+%d)' % lag_size
 labels = series[labels_col]
 series = series.drop(labels_col, axis=1)
 
-X_train, X_valid, Y_train, Y_valid = train_test_split(series, labels.values, test_size=0.4, random_state=0)
+X_train, X_valid, Y_train, Y_valid = train_test_split(series, labels.values, test_size=0.2, random_state=0)
 print('Train set shape', X_train.shape)
 print('Validation set shape', X_valid.shape)
 X_train.head()
@@ -186,18 +225,34 @@ X_train.head()
 * Input shape **[samples, timesteps]**.
 """
 
-epochs = 40
+epochs = 100
 batch = 256
-lr = 0.0003
+lr = 0.001
 adam = optimizers.Adam(lr)
 
+# Define callbacks for training improvements
+early_stopping = EarlyStopping(monitor='val_loss', patience=15, restore_best_weights=True, verbose=1)
+reduce_lr = ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=0.00001, verbose=1)
+
 model_mlp = Sequential()
-model_mlp.add(Dense(100, activation='relu', input_dim=X_train.shape[1]))
+model_mlp.add(Dense(256, activation='relu', input_dim=X_train.shape[1]))
+model_mlp.add(BatchNormalization())
+model_mlp.add(Dropout(0.3))
+model_mlp.add(Dense(128, activation='relu'))
+model_mlp.add(BatchNormalization())
+model_mlp.add(Dropout(0.3))
+model_mlp.add(Dense(64, activation='relu'))
+model_mlp.add(BatchNormalization())
+model_mlp.add(Dropout(0.2))
+model_mlp.add(Dense(32, activation='relu'))
+model_mlp.add(Dropout(0.2))
 model_mlp.add(Dense(1))
-model_mlp.compile(loss='mse', optimizer=adam)
+model_mlp.compile(loss='mse', optimizer=adam, metrics=['mae'])
 model_mlp.summary()
 
-mlp_history = model_mlp.fit(X_train.values, Y_train, validation_data=(X_valid.values, Y_valid), epochs=epochs, verbose=2)
+mlp_history = model_mlp.fit(X_train.values, Y_train, validation_data=(X_valid.values, Y_valid), 
+                             epochs=epochs, batch_size=batch, verbose=2, 
+                             callbacks=[early_stopping, reduce_lr])
 
 """### CNN for Time Series Forecasting
 
@@ -216,15 +271,28 @@ print('Train set shape', X_train_series.shape)
 print('Validation set shape', X_valid_series.shape)
 
 model_cnn = Sequential()
-model_cnn.add(Conv1D(filters=64, kernel_size=2, activation='relu', input_shape=(X_train_series.shape[1], X_train_series.shape[2])))
+model_cnn.add(Conv1D(filters=128, kernel_size=3, activation='relu', input_shape=(X_train_series.shape[1], X_train_series.shape[2])))
+model_cnn.add(BatchNormalization())
+model_cnn.add(Conv1D(filters=128, kernel_size=3, activation='relu'))
+model_cnn.add(BatchNormalization())
 model_cnn.add(MaxPooling1D(pool_size=2))
+model_cnn.add(Dropout(0.3))
+model_cnn.add(Conv1D(filters=64, kernel_size=3, activation='relu'))
+model_cnn.add(BatchNormalization())
+model_cnn.add(MaxPooling1D(pool_size=2))
+model_cnn.add(Dropout(0.3))
 model_cnn.add(Flatten())
+model_cnn.add(Dense(100, activation='relu'))
+model_cnn.add(Dropout(0.3))
 model_cnn.add(Dense(50, activation='relu'))
+model_cnn.add(Dropout(0.2))
 model_cnn.add(Dense(1))
-model_cnn.compile(loss='mse', optimizer=adam)
+model_cnn.compile(loss='mse', optimizer=adam, metrics=['mae'])
 model_cnn.summary()
 
-cnn_history = model_cnn.fit(X_train_series, Y_train, validation_data=(X_valid_series, Y_valid), epochs=epochs, verbose=2)
+cnn_history = model_cnn.fit(X_train_series, Y_train, validation_data=(X_valid_series, Y_valid), 
+                            epochs=epochs, batch_size=batch, verbose=2, 
+                            callbacks=[early_stopping, reduce_lr])
 
 """### LSTM for Time Series Forecasting
 
@@ -233,12 +301,22 @@ cnn_history = model_cnn.fit(X_train_series, Y_train, validation_data=(X_valid_se
 """
 
 model_lstm = Sequential()
-model_lstm.add(LSTM(50, activation='relu', input_shape=(X_train_series.shape[1], X_train_series.shape[2])))
+model_lstm.add(Bidirectional(LSTM(100, activation='relu', return_sequences=True, dropout=0.3, recurrent_dropout=0.2), 
+                             input_shape=(X_train_series.shape[1], X_train_series.shape[2])))
+model_lstm.add(BatchNormalization())
+model_lstm.add(Bidirectional(LSTM(50, activation='relu', dropout=0.3, recurrent_dropout=0.2)))
+model_lstm.add(BatchNormalization())
+model_lstm.add(Dense(50, activation='relu'))
+model_lstm.add(Dropout(0.3))
+model_lstm.add(Dense(25, activation='relu'))
+model_lstm.add(Dropout(0.2))
 model_lstm.add(Dense(1))
-model_lstm.compile(loss='mse', optimizer=adam)
+model_lstm.compile(loss='mse', optimizer=adam, metrics=['mae'])
 model_lstm.summary()
 
-lstm_history = model_lstm.fit(X_train_series, Y_train, validation_data=(X_valid_series, Y_valid), epochs=epochs, verbose=2)
+lstm_history = model_lstm.fit(X_train_series, Y_train, validation_data=(X_valid_series, Y_valid), 
+                              epochs=epochs, batch_size=batch, verbose=2, 
+                              callbacks=[early_stopping, reduce_lr])
 
 """### CNN-LSTM for Time Series Forecasting
 * Input shape **[samples, subsequences, timesteps, features]**.
@@ -262,14 +340,26 @@ print('Train set shape', X_train_series_sub.shape)
 print('Validation set shape', X_valid_series_sub.shape)
 
 model_cnn_lstm = Sequential()
-model_cnn_lstm.add(TimeDistributed(Conv1D(filters=64, kernel_size=1, activation='relu'), input_shape=(None, X_train_series_sub.shape[2], X_train_series_sub.shape[3])))
+model_cnn_lstm.add(TimeDistributed(Conv1D(filters=64, kernel_size=3, activation='relu', padding='same'), 
+                                   input_shape=(None, X_train_series_sub.shape[2], X_train_series_sub.shape[3])))
+model_cnn_lstm.add(TimeDistributed(BatchNormalization()))
+model_cnn_lstm.add(TimeDistributed(Conv1D(filters=64, kernel_size=3, activation='relu', padding='same')))
+model_cnn_lstm.add(TimeDistributed(BatchNormalization()))
 model_cnn_lstm.add(TimeDistributed(MaxPooling1D(pool_size=2)))
+model_cnn_lstm.add(TimeDistributed(Dropout(0.3)))
 model_cnn_lstm.add(TimeDistributed(Flatten()))
-model_cnn_lstm.add(LSTM(50, activation='relu'))
+model_cnn_lstm.add(Bidirectional(LSTM(100, activation='relu', return_sequences=True, dropout=0.3, recurrent_dropout=0.2)))
+model_cnn_lstm.add(BatchNormalization())
+model_cnn_lstm.add(Bidirectional(LSTM(50, activation='relu', dropout=0.3, recurrent_dropout=0.2)))
+model_cnn_lstm.add(BatchNormalization())
+model_cnn_lstm.add(Dense(50, activation='relu'))
+model_cnn_lstm.add(Dropout(0.3))
 model_cnn_lstm.add(Dense(1))
-model_cnn_lstm.compile(loss='mse', optimizer=adam)
+model_cnn_lstm.compile(loss='mse', optimizer=adam, metrics=['mae'])
 
-cnn_lstm_history = model_cnn_lstm.fit(X_train_series_sub, Y_train, validation_data=(X_valid_series_sub, Y_valid), epochs=epochs, verbose=2)
+cnn_lstm_history = model_cnn_lstm.fit(X_train_series_sub, Y_train, validation_data=(X_valid_series_sub, Y_valid), 
+                                      epochs=epochs, batch_size=batch, verbose=2, 
+                                      callbacks=[early_stopping, reduce_lr])
 
 """### Comparing models"""
 
